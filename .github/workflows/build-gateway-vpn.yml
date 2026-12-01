@@ -3,10 +3,12 @@
 # Soft's `releases/latest` (its updater, phone and proxy APKs, install scripts, site) never sees them:
 #  - `gateway-vpn-v<version>`: the console (desktop bundles + latest.json, the Android APK) as a DRAFT prerelease,
 #    for the owner only; nothing reads it (the console has no self-update);
-#  - `gateway-vpn-server-v<version>`: gateway-vpn-server for Linux x86_64 / aarch64 with minisign `.sig`s (the shared
-#    release key, the version signed in) and SHA256SUMS, a PUBLIC prerelease (GitHub never picks a prerelease as
-#    latest, not even when the latest is deleted): the console of the same version downloads it for its hosts.
-#    It stays a draft until every build is in it, then it is published.
+#  - `gateway-vpn-server-v<version>`: gateway-vpn-server for Linux (static musl builds: x86_64, aarch64, armv7, i686,
+#    riscv64, ppc64le, s390x) with minisign `.sig`s (the shared release key, the version signed in) and SHA256SUMS, a
+#    PUBLIC prerelease (GitHub never picks a prerelease as latest, not even when the latest is deleted): the console of
+#    the same version downloads it for its hosts. It stays a draft until every build is in it, then it is published.
+#    A run for a version already published only ADDS the arches it lacks (never replaces a binary or a .sig) and
+#    regenerates SHA256SUMS.
 # Nothing of the source may leak from this public repo:
 #  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
 #  - no caches of source-derived files (rust-cache keeps the crates registry only, not target/);
@@ -399,8 +401,8 @@ jobs:
         if: always()
         run: rm -f apps/gateway-vpn/src-tauri/gen/android/release.jks apps/gateway-vpn/src-tauri/gen/android/keystore.properties
 
-  # The public server release: a draft until both builds and SHA256SUMS are in it. A published one is refused (bump the
-  # version: a host must never get other bytes under a version it has seen).
+  # The public server release: a draft until every build and SHA256SUMS are in it. Published already: only the arches
+  # it lacks are added (a host must never get other bytes under a version it has seen).
   server-release:
     needs: plan
     if: needs.plan.outputs.server == 'true'
@@ -409,6 +411,7 @@ jobs:
       id: ${{ steps.release.outputs.id }}
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
+      published: ${{ steps.release.outputs.published }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -432,56 +435,85 @@ jobs:
           FOUND="${FOUND%%$'\n'*}"
           if [ -n "$FOUND" ]; then
             read -r ID DRAFT <<<"$FOUND"
-            if [ "$DRAFT" != "true" ]; then
-              echo "::error::$TAG is already published: bump the version before building again."
-              exit 1
+            if [ "$DRAFT" = "true" ]; then
+              PUBLISHED=false
+              echo "Reusing the draft $TAG ($ID)."
+            else
+              PUBLISHED=true
+              echo "$TAG ($ID) is published: only the arches it lacks are added."
             fi
-            echo "Reusing the draft $TAG ($ID)."
           else
+            PUBLISHED=false
             ID="$(gh api -X POST "repos/$REPO/releases" \
               -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
               -f name="Gateway VPN server v${VERSION}" \
-              -f body="gateway-vpn-server ${VERSION} for Linux (x86_64, aarch64): what the Gateway VPN console ${VERSION} installs on its hosts. Each build has a minisign signature (.sig); SHA256SUMS lists them." \
+              -f body="gateway-vpn-server ${VERSION} for Linux, static builds (x86_64, aarch64, armv7, i686, riscv64, ppc64le, s390x): what the Gateway VPN console ${VERSION} installs on its hosts. Each build has a minisign signature (.sig); SHA256SUMS lists them." \
               -F draft=true -F prerelease=true -f make_latest=false --jq .id)"
             echo "Created the draft $TAG ($ID)."
           fi
-          { echo "id=$ID"; echo "tag=$TAG"; echo "version=$VERSION"; } >> "$GITHUB_OUTPUT"
+          { echo "id=$ID"; echo "tag=$TAG"; echo "version=$VERSION"; echo "published=$PUBLISHED"; } >> "$GITHUB_OUTPUT"
 
-  # gateway-vpn-server-<arch>-linux, built as the owner builds it (scripts/gateway-vpn-server.sh: Debian 12 container,
-  # glibc 2.36) on a runner of that arch, signed with the release key bound to its file name and version.
+  # gateway-vpn-server-<arch>-linux, built as the owner builds it (scripts/gateway-vpn-server.sh: a static musl build,
+  # cross-compiled with cargo-zigbuild in a container), signed with the release key bound to its file name and version.
+  # Arches as gv_api::SERVER_ARCHES names them. Into a published release only an arch it lacks: one it has is skipped.
   server:
     needs: server-release
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
-        include:
-          - arch: x86_64
-            platform: ubuntu-latest
-          - arch: aarch64
-            platform: ubuntu-24.04-arm
-    runs-on: ${{ matrix.platform }}
+        arch: [x86_64, aarch64, armv7, i686, riscv64, ppc64le, s390x]
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - id: has
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ID: ${{ needs.server-release.outputs.id }}
+          PUBLISHED: ${{ needs.server-release.outputs.published }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          NAME="gateway-vpn-server-${ARCH}-linux"
+          NAMES="$(gh api --paginate "repos/$REPO/releases/$ID/assets?per_page=100" --jq '.[].name')"
+          has() { grep -qxF "$1" <<<"$NAMES"; }
+          SKIP=false
+          if [ "$PUBLISHED" = "true" ]; then
+            if has "$NAME" && has "$NAME.sig"; then
+              SKIP=true
+              echo "$NAME is in the published release already: kept as it is."
+            elif has "$NAME" || has "$NAME.sig"; then
+              echo "::error::the published release has only one of $NAME / $NAME.sig: fix it by hand"
+              exit 1
+            fi
+          fi
+          echo "skip=$SKIP" >> "$GITHUB_OUTPUT"
+
+      - if: steps.has.outputs.skip != 'true'
+        uses: actions/checkout@v4
         with:
           repository: s00d/gateway-soft-rs
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
 
-      - uses: actions/checkout@v4
+      - if: steps.has.outputs.skip != 'true'
+        uses: actions/checkout@v4
         with:
           path: .ci
           sparse-checkout: ci
           persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - if: steps.has.outputs.skip != 'true'
+        uses: actions/setup-node@v4
         with:
           node-version: 22
 
       - name: Build gateway-vpn-server
+        if: steps.has.outputs.skip != 'true'
         run: node .ci/ci/quiet.mjs bash scripts/gateway-vpn-server.sh "${{ matrix.arch }}"
 
       - name: Sign and upload
+        if: steps.has.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -489,12 +521,17 @@ jobs:
           TAG: ${{ needs.server-release.outputs.tag }}
           VERSION: ${{ needs.server-release.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          PUBLISHED: ${{ needs.server-release.outputs.published }}
         run: |
           set -euo pipefail
           FILE="target/gateway-vpn-server/builds/gateway-vpn-server-${ARCH}-linux"
           # The console refuses a signature whose signed comment does not name this file and this version.
           npx --yes @tauri-apps/cli@2.12.4 signer sign --app-version "$VERSION" "$FILE"
-          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "$FILE" "$FILE.sig"
+          # A draft's rerun replaces its own uploads; a published release never gets a name replaced (gh refuses one
+          # that exists without --clobber).
+          CLOBBER=--clobber
+          [ "$PUBLISHED" = "true" ] && CLOBBER=
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" $CLOBBER "$FILE" "$FILE.sig"
 
       - name: Upload the encrypted build log
         if: failure()
@@ -505,7 +542,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-  # Every build is in: SHA256SUMS of what the release holds, then published (public, prerelease, never latest).
+  # Every build is in: SHA256SUMS of every binary the release holds, then published (public, prerelease, never latest);
+  # a published one only gets the new SHA256SUMS.
   server-publish:
     needs: [server-release, server]
     runs-on: ubuntu-latest
@@ -515,6 +553,7 @@ jobs:
           REPO: ${{ github.repository }}
           ID: ${{ needs.server-release.outputs.id }}
           TAG: ${{ needs.server-release.outputs.tag }}
+          PUBLISHED: ${{ needs.server-release.outputs.published }}
         run: |
           set -euo pipefail
           mkdir -p rel && cd rel
@@ -522,7 +561,9 @@ jobs:
           sha256sum gateway-vpn-server-*-linux > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" -R "$REPO" --clobber SHA256SUMS
-          gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
+          if [ "$PUBLISHED" != "true" ]; then
+            gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
+          fi
 
   summary:
     needs: [release, build-desktop, android, server-release, server-publish]
