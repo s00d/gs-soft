@@ -65,13 +65,20 @@ jobs:
             # rustls/ring is the only C code (no OpenSSL): it needs the NDK clang per target.
             echo "CC_aarch64_linux_android=$BIN/aarch64-linux-android26-clang"
             echo "AR_aarch64_linux_android=$BIN/llvm-ar"
+            echo "RANLIB_aarch64_linux_android=$BIN/llvm-ranlib"
             echo "CC_armv7_linux_androideabi=$BIN/armv7a-linux-androideabi26-clang"
             echo "AR_armv7_linux_androideabi=$BIN/llvm-ar"
+            echo "RANLIB_armv7_linux_androideabi=$BIN/llvm-ranlib"
           } >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi
+      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
+        shell: bash
+        env:
+          TARGETS: aarch64-linux-android,armv7-linux-androideabi
+        run: |
+          set -euo pipefail
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
 
       - uses: Swatinem/rust-cache@v2
         with:

@@ -64,10 +64,14 @@ jobs:
           # The default also installs the legacy `tools` package, gone from cmdline-tools 16+.
           packages: platform-tools
 
-      - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
+        shell: bash
+        env:
+          TARGETS: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+        run: |
+          set -euo pipefail
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
 
       - name: Configure NDK toolchain for C cross-builds (ring, mlua)
         run: |
