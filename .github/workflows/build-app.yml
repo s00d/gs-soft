@@ -170,19 +170,20 @@ jobs:
           if-no-files-found: ignore
           retention-days: 3
 
-      - name: Upload bundles (manual)
+      # The draft is made by the tauri-action jobs; a quick armv7 job can finish before any of them, so its
+      # bundles go up as an artifact and the armv7-updater job (after every matrix job) puts them in the draft.
+      - name: Keep the bundles for the release (manual)
         if: matrix.manual_upload
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET: ${{ matrix.rust_targets }}
-        run: |
-          VERSION="$(node -p "require('./package.json').version")"
-          # The .sig files feed the linux-armv7 entries the armv7-updater job adds to latest.json.
-          shopt -s nullglob
-          # -R: the workspace is the gateway-soft-rs checkout, its git remote is not this repo.
-          gh release upload "v${VERSION}" -R "$GITHUB_REPOSITORY" --clobber \
-            target/${TARGET}/release/bundle/deb/*.deb target/${TARGET}/release/bundle/deb/*.deb.sig \
-            target/${TARGET}/release/bundle/rpm/*.rpm target/${TARGET}/release/bundle/rpm/*.rpm.sig
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundles-${{ matrix.os }}
+          path: |
+            target/${{ matrix.rust_targets }}/release/bundle/deb/*.deb
+            target/${{ matrix.rust_targets }}/release/bundle/deb/*.deb.sig
+            target/${{ matrix.rust_targets }}/release/bundle/rpm/*.rpm
+            target/${{ matrix.rust_targets }}/release/bundle/rpm/*.rpm.sig
+          if-no-files-found: error
+          retention-days: 3
 
   # tauri-action skips the armv7 bundles (it looks for `_armv7` names, the bundler writes `armhf`), so
   # latest.json gets no armv7 entry and armv7 installs could not update. After every matrix job (they
@@ -200,6 +201,22 @@ jobs:
           persist-credentials: false
           sparse-checkout: package.json
           sparse-checkout-cone-mode: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: bundles-linux-armv7
+          path: armv7-bundles
+
+      - name: Put the armv7 bundles in the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          # The .sig files feed the linux-armv7 entries the next step adds to latest.json.
+          find armv7-bundles -type f \( -name '*.deb' -o -name '*.deb.sig' -o -name '*.rpm' -o -name '*.rpm.sig' \) -print0 \
+            | xargs -0 gh release upload "v${VERSION}" -R "$REPO" --clobber
 
       - name: Add linux-armv7 to latest.json
         env:
