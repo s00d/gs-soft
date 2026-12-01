@@ -1,7 +1,12 @@
-# Manual only. Builds Gateway VPN (apps/gateway-vpn of the private s00d/gateway-soft-rs) here, in public, so
-# Actions minutes are free. Its releases are its own (ADR-0060 there): tag `gateway-vpn-v<version>`, a DRAFT
-# PRERELEASE, never "latest", so Gateway Soft's `releases/latest` (its updater, phone and proxy APKs, install
-# scripts, site) never sees them. Gateway VPN's node finds them itself (the newest `gateway-vpn-v*` release).
+# Manual only. Builds Gateway VPN (apps/gateway-vpn and gateway-vpn-server of the private s00d/gateway-soft-rs) here,
+# in public, so Actions minutes are free. Two releases of its own (ADR-0060 there), neither ever "latest", so Gateway
+# Soft's `releases/latest` (its updater, phone and proxy APKs, install scripts, site) never sees them:
+#  - `gateway-vpn-v<version>`: the console (desktop bundles + latest.json, the Android APK) as a DRAFT prerelease,
+#    for the owner only; nothing reads it (the console has no self-update);
+#  - `gateway-vpn-server-v<version>`: gateway-vpn-server for Linux x86_64 / aarch64 with minisign `.sig`s (the shared
+#    release key, the version signed in) and SHA256SUMS, a PUBLIC prerelease (GitHub never picks a prerelease as
+#    latest, not even when the latest is deleted): the console of the same version downloads it for its hosts.
+#    It stays a draft until every build is in it, then it is published.
 # Nothing of the source may leak from this public repo:
 #  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
 #  - no caches of source-derived files (rust-cache keeps the crates registry only, not target/);
@@ -14,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       platforms:
-        description: "Comma-separated: android, macos, linux, linux-aarch64, linux-armv7, windows, windows-x86, windows-arm64 (empty = all)"
+        description: "Comma-separated: android, macos, linux, linux-aarch64, linux-armv7, windows, windows-x86, windows-arm64, server (empty = all)"
         required: false
         default: ""
       ref:
@@ -30,13 +35,14 @@ env:
   LINUX_DEPS: libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libssl-dev libudev-dev libasound2-dev libdbus-1-dev
 
 jobs:
-  # Picks the desktop matrix (`platforms` input; empty = all) and whether Android builds.
+  # Picks the desktop matrix (`platforms` input; empty = all) and whether Android and the server build.
   plan:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       desktop: ${{ steps.plan.outputs.desktop }}
       android: ${{ steps.plan.outputs.android }}
+      server: ${{ steps.plan.outputs.server }}
     steps:
       - id: plan
         env:
@@ -55,18 +61,21 @@ jobs:
               {"os": "windows-arm64", "platform": "windows-latest", "args": "--target aarch64-pc-windows-msvc --bundles nsis", "rust_targets": "aarch64-pc-windows-msvc"}
           ]
           wanted = {p.strip() for p in os.environ.get("PLATFORMS", "").split(",") if p.strip()}
-          unknown = wanted - {e["os"] for e in entries} - {"android"}
+          unknown = wanted - {e["os"] for e in entries} - {"android", "server"}
           if unknown:
               raise SystemExit(f"unknown platforms: {sorted(unknown)}")
           picked = [e for e in entries if not wanted or e["os"] in wanted]
           print("matrix=" + json.dumps({"include": picked}))
           print("desktop=" + ("true" if picked else "false"))
           print("android=" + ("true" if not wanted or "android" in wanted else "false"))
+          print("server=" + ("true" if not wanted or "server" in wanted else "false"))
           PY
 
-  # One draft prerelease `gateway-vpn-v<version>` for every job (no race between matrix jobs), never "latest".
+  # One draft prerelease `gateway-vpn-v<version>` for every app job (no race between matrix jobs), never "latest".
   # A rerun of the same version uploads into its draft; a published one is refused (bump the version).
   release:
+    needs: plan
+    if: needs.plan.outputs.desktop == 'true' || needs.plan.outputs.android == 'true'
     runs-on: ubuntu-latest
     outputs:
       id: ${{ steps.release.outputs.id }}
@@ -187,7 +196,8 @@ jobs:
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
-      # Signed with Gateway Soft's minisign key (the key is shared, ADR-0058); latest.json goes into this release.
+      # Signed with Gateway Soft's minisign key (the key is shared, ADR-0058); latest.json goes into this draft (kept for
+      # a console updater, which is off while the release is a draft).
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -378,17 +388,147 @@ jobs:
         if: always()
         run: rm -f apps/gateway-vpn/src-tauri/gen/android/release.jks apps/gateway-vpn/src-tauri/gen/android/keystore.properties
 
-  summary:
-    needs: [release, build-desktop, android]
-    if: ${{ !cancelled() && needs.release.result == 'success' }}
+  # The public server release: a draft until both builds and SHA256SUMS are in it. A published one is refused (bump the
+  # version: a host must never get other bytes under a version it has seen).
+  server-release:
+    needs: plan
+    if: needs.plan.outputs.server == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      id: ${{ steps.release.outputs.id }}
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+
+      - id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./package.json').version")"
+          TAG="gateway-vpn-server-v${VERSION}"
+          FOUND="$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\"")"
+          FOUND="${FOUND%%$'\n'*}"
+          if [ -n "$FOUND" ]; then
+            read -r ID DRAFT <<<"$FOUND"
+            if [ "$DRAFT" != "true" ]; then
+              echo "::error::$TAG is already published: bump the version before building again."
+              exit 1
+            fi
+            echo "Reusing the draft $TAG ($ID)."
+          else
+            ID="$(gh api -X POST "repos/$REPO/releases" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="Gateway VPN server v${VERSION}" \
+              -f body="gateway-vpn-server ${VERSION} for Linux (x86_64, aarch64): what the Gateway VPN console ${VERSION} installs on its hosts. Each build has a minisign signature (.sig); SHA256SUMS lists them." \
+              -F draft=true -F prerelease=true -f make_latest=false --jq .id)"
+            echo "Created the draft $TAG ($ID)."
+          fi
+          { echo "id=$ID"; echo "tag=$TAG"; echo "version=$VERSION"; } >> "$GITHUB_OUTPUT"
+
+  # gateway-vpn-server-<arch>-linux, built as the owner builds it (scripts/gateway-vpn-server.sh: Debian 12 container,
+  # glibc 2.36) on a runner of that arch, signed with the release key bound to its file name and version.
+  server:
+    needs: server-release
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            platform: ubuntu-latest
+          - arch: aarch64
+            platform: ubuntu-24.04-arm
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build gateway-vpn-server
+        run: node .ci/ci/quiet.mjs bash scripts/gateway-vpn-server.sh "${{ matrix.arch }}"
+
+      - name: Sign and upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TAG: ${{ needs.server-release.outputs.tag }}
+          VERSION: ${{ needs.server-release.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          FILE="target/gateway-vpn-server/builds/gateway-vpn-server-${ARCH}-linux"
+          # The console refuses a signature whose signed comment does not name this file and this version.
+          npx --yes @tauri-apps/cli@2.12.4 signer sign --app-version "$VERSION" "$FILE"
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "$FILE" "$FILE.sig"
+
+      - name: Upload the encrypted build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # Every build is in: SHA256SUMS of what the release holds, then published (public, prerelease, never latest).
+  server-publish:
+    needs: [server-release, server]
     runs-on: ubuntu-latest
     steps:
       - env:
-          TAG: ${{ needs.release.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
+          ID: ${{ needs.server-release.outputs.id }}
+          TAG: ${{ needs.server-release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p rel && cd rel
+          gh release download "$TAG" -R "$REPO" -p 'gateway-vpn-server-*-linux'
+          sha256sum gateway-vpn-server-*-linux > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" -R "$REPO" --clobber SHA256SUMS
+          gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
+
+  summary:
+    needs: [release, build-desktop, android, server-release, server-publish]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          APP: ${{ needs.release.outputs.tag }}
+          SERVER: ${{ needs.server-release.outputs.tag }}
+          PUBLISHED: ${{ needs.server-publish.result }}
         run: |
           {
-            echo "Draft prerelease \`$TAG\`. Publish it (never as latest):"
-            echo ""
-            echo "\`gh release edit $TAG -R $REPO --draft=false --prerelease --latest=false\`"
+            if [ -n "$APP" ]; then
+              echo "Console: draft \`$APP\` (stays a draft: download it from the Releases page while signed in)."
+            fi
+            if [ -n "$SERVER" ]; then
+              echo ""
+              echo "Server: \`$SERVER\`, publish: $PUBLISHED (public prerelease, never latest)."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
