@@ -4,7 +4,8 @@
 #  - `gateway-vpn-v<version>`: the console (desktop bundles + latest.json, the Android APK) as a DRAFT prerelease,
 #    for the owner only; nothing reads it (the console has no self-update);
 #  - `gateway-vpn-server-v<version>`: gateway-vpn-server for Linux (static musl builds: x86_64, aarch64, armv7, i686,
-#    riscv64, ppc64le, s390x) with minisign `.sig`s (the shared release key, the version signed in) and SHA256SUMS, a
+#    riscv64, ppc64le, s390x), macOS (aarch64, x86_64) and Windows (x86_64, aarch64, i686; wintun inside) with
+#    minisign `.sig`s (the shared release key, the version signed in) and SHA256SUMS, a
 #    PUBLIC prerelease (GitHub never picks a prerelease as latest, not even when the latest is deleted): the console of
 #    the same version downloads it for its hosts. It stays a draft until every build is in it, then it is published.
 #    A run for a version already published only ADDS the arches it lacks (never replaces a binary or a .sig) and
@@ -447,22 +448,40 @@ jobs:
             ID="$(gh api -X POST "repos/$REPO/releases" \
               -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
               -f name="Gateway VPN server v${VERSION}" \
-              -f body="gateway-vpn-server ${VERSION} for Linux, static builds (x86_64, aarch64, armv7, i686, riscv64, ppc64le, s390x): what the Gateway VPN console ${VERSION} installs on its hosts. Each build has a minisign signature (.sig); SHA256SUMS lists them." \
+              -f body="gateway-vpn-server ${VERSION} for Linux (static builds: x86_64, aarch64, armv7, i686, riscv64, ppc64le, s390x), macOS (aarch64, x86_64) and Windows (x86_64, aarch64, i686): what the Gateway VPN console ${VERSION} installs on its hosts. Each build has a minisign signature (.sig); SHA256SUMS lists them." \
               -F draft=true -F prerelease=true -f make_latest=false --jq .id)"
             echo "Created the draft $TAG ($ID)."
           fi
           { echo "id=$ID"; echo "tag=$TAG"; echo "version=$VERSION"; echo "published=$PUBLISHED"; } >> "$GITHUB_OUTPUT"
 
   # gateway-vpn-server-<arch>-linux, built as the owner builds it (scripts/gateway-vpn-server.sh: a static musl build,
-  # cross-compiled with cargo-zigbuild in a container), signed with the release key bound to its file name and version.
-  # Arches as gv_api::SERVER_ARCHES names them. Into a published release only an arch it lacks: one it has is skipped.
+  # cross-compiled with cargo-zigbuild in a container); gateway-vpn-server-<arch>-macos on macOS and
+  # gateway-vpn-server-<arch>-windows.exe on Windows, built as the app's bundles build theirs
+  # (scripts/gateway-vpn-bundle-server.sh: the triple, wintun.dll embedded, Strawberry perl for SQLCipher's OpenSSL).
+  # Each signed with the release key bound to its file name and version. Names as gv_api::server_asset names them.
+  # Into a published release only a build it lacks: one it has is skipped.
   server:
     needs: server-release
     strategy:
       fail-fast: false
       matrix:
-        arch: [x86_64, aarch64, armv7, i686, riscv64, ppc64le, s390x]
-    runs-on: ubuntu-latest
+        include:
+          - { asset: gateway-vpn-server-x86_64-linux, runner: ubuntu-latest, arch: x86_64 }
+          - { asset: gateway-vpn-server-aarch64-linux, runner: ubuntu-latest, arch: aarch64 }
+          - { asset: gateway-vpn-server-armv7-linux, runner: ubuntu-latest, arch: armv7 }
+          - { asset: gateway-vpn-server-i686-linux, runner: ubuntu-latest, arch: i686 }
+          - { asset: gateway-vpn-server-riscv64-linux, runner: ubuntu-latest, arch: riscv64 }
+          - { asset: gateway-vpn-server-ppc64le-linux, runner: ubuntu-latest, arch: ppc64le }
+          - { asset: gateway-vpn-server-s390x-linux, runner: ubuntu-latest, arch: s390x }
+          - { asset: gateway-vpn-server-aarch64-macos, runner: macos-latest, triple: aarch64-apple-darwin }
+          - { asset: gateway-vpn-server-x86_64-macos, runner: macos-latest, triple: x86_64-apple-darwin }
+          - { asset: gateway-vpn-server-x86_64-windows.exe, runner: windows-latest, triple: x86_64-pc-windows-msvc }
+          - { asset: gateway-vpn-server-aarch64-windows.exe, runner: windows-latest, triple: aarch64-pc-windows-msvc }
+          - { asset: gateway-vpn-server-i686-windows.exe, runner: windows-latest, triple: i686-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - id: has
         env:
@@ -470,10 +489,9 @@ jobs:
           REPO: ${{ github.repository }}
           ID: ${{ needs.server-release.outputs.id }}
           PUBLISHED: ${{ needs.server-release.outputs.published }}
-          ARCH: ${{ matrix.arch }}
+          NAME: ${{ matrix.asset }}
         run: |
           set -euo pipefail
-          NAME="gateway-vpn-server-${ARCH}-linux"
           NAMES="$(gh api --paginate "repos/$REPO/releases/$ID/assets?per_page=100" --jq '.[].name')"
           has() { grep -qxF "$1" <<<"$NAMES"; }
           SKIP=false
@@ -508,9 +526,39 @@ jobs:
         with:
           node-version: 22
 
+      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
+        if: steps.has.outputs.skip != 'true' && matrix.triple
+        env:
+          TARGETS: ${{ matrix.triple }}
+        run: |
+          set -euo pipefail
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal --target "$TARGETS"
+
+      - if: steps.has.outputs.skip != 'true' && matrix.triple
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: vpn-server-${{ matrix.triple }}
+          cache-targets: "false"
+
       - name: Build gateway-vpn-server
         if: steps.has.outputs.skip != 'true'
-        run: node .ci/ci/quiet.mjs bash scripts/gateway-vpn-server.sh "${{ matrix.arch }}"
+        env:
+          ARCH: ${{ matrix.arch }}
+          TRIPLE: ${{ matrix.triple }}
+          NAME: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ -n "$ARCH" ]; then
+            node .ci/ci/quiet.mjs bash scripts/gateway-vpn-server.sh "$ARCH"
+            cp "target/gateway-vpn-server/builds/$NAME" "dist/$NAME"
+          else
+            TAURI_ENV_TARGET_TRIPLE="$TRIPLE" node .ci/ci/quiet.mjs bash scripts/gateway-vpn-bundle-server.sh
+            built=apps/gateway-vpn/src-tauri/server/gateway-vpn-server
+            case "$NAME" in *.exe) built="$built.exe" ;; esac
+            cp "$built" "dist/$NAME"
+          fi
 
       - name: Sign and upload
         if: steps.has.outputs.skip != 'true'
@@ -520,11 +568,11 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           TAG: ${{ needs.server-release.outputs.tag }}
           VERSION: ${{ needs.server-release.outputs.version }}
-          ARCH: ${{ matrix.arch }}
+          NAME: ${{ matrix.asset }}
           PUBLISHED: ${{ needs.server-release.outputs.published }}
         run: |
           set -euo pipefail
-          FILE="target/gateway-vpn-server/builds/gateway-vpn-server-${ARCH}-linux"
+          FILE="dist/$NAME"
           # The console refuses a signature whose signed comment does not name this file and this version.
           npx --yes @tauri-apps/cli@2.12.4 signer sign --app-version "$VERSION" "$FILE"
           # A draft's rerun replaces its own uploads; a published release never gets a name replaced (gh refuses one
@@ -537,7 +585,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-log-${{ github.job }}-${{ matrix.arch }}
+          name: build-log-${{ github.job }}-${{ matrix.asset }}
           path: ${{ runner.temp }}/build-logs/
           if-no-files-found: ignore
           retention-days: 3
@@ -557,8 +605,10 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p rel && cd rel
-          gh release download "$TAG" -R "$REPO" -p 'gateway-vpn-server-*-linux'
-          sha256sum gateway-vpn-server-*-linux > SHA256SUMS
+          gh release download "$TAG" -R "$REPO" -p 'gateway-vpn-server-*-linux' -p 'gateway-vpn-server-*-macos' \
+            -p 'gateway-vpn-server-*-windows.exe'
+          shopt -s nullglob
+          sha256sum gateway-vpn-server-*-linux gateway-vpn-server-*-macos gateway-vpn-server-*-windows.exe > SHA256SUMS
           cat SHA256SUMS
           gh release upload "$TAG" -R "$REPO" --clobber SHA256SUMS
           if [ "$PUBLISHED" != "true" ]; then
