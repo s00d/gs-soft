@@ -1,0 +1,126 @@
+# Manual only. After a release run of build-gateway-vpn.yml: the release smoke of gateway-vpn-server (and, when asked,
+# its latency bench) on the owner's test host over SSH, by the e2e tools of the private s00d/gateway-soft-rs
+# (crates/gv-server/tests/e2e, docs/guides/gateway-vpn-e2e.md there). On the test host the published
+# `gateway-vpn-server-v<version>` is downloaded and checked as the console checks it (size, GitHub's SHA-256,
+# SHA256SUMS, the minisign signature of the console's key naming that file and version), installed by `setup` on a
+# fresh systemd host in Docker (the previous release first, then an update to this one that waits for a
+# confirmation), and traffic pushed through it; a failure undoes the update and runs the same smoke against the
+# previous build. Everything there is a container named gv-e2e-*; the host's own server is never touched.
+# Exit codes of the smoke: 0 PASS, 1 FAIL (rolled back, the previous build passes), 2 INCONCLUSIVE (a fixture or
+# GitHub down: nothing said of the server), 3 FAIL with the rollback not proven.
+# Nothing of the source may leak from this public repo:
+#  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY) of the test tools only, credentials not kept;
+#  - the run goes through ci/quiet.mjs (a Python traceback quotes source lines): hidden on success, encrypted for the
+#    owner on failure; the job summary shows only the tools' own report (results and timings);
+#  - no caches, no artifacts other than that encrypted log.
+name: E2E Gateway VPN server
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "gateway-vpn-server release to check, e.g. 0.10.0 (empty = the newest published)"
+        required: false
+        default: ""
+      previous:
+        description: "Release it is updated from and rolled back to (empty = the one before it; none = a fresh install, no rollback)"
+        required: false
+        default: ""
+      bench:
+        description: "Also the latency bench of that release (after a passing smoke)"
+        type: boolean
+        default: false
+      ref:
+        description: "Branch, tag or SHA of gateway-soft-rs for the tools (empty = its default branch)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# One run at a time on the test host (the tools also lock it).
+concurrency:
+  group: e2e-gateway-vpn-test-host
+  cancel-in-progress: false
+
+env:
+  LOG_PUBLIC_KEY: ${{ secrets.LOG_PUBLIC_KEY }}
+  Q: node ${{ github.workspace }}/.ci/ci/quiet.mjs
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: |
+            crates/gv-server/tests/e2e/
+            crates/gv-server/tests/lab/world.py
+            crates/gv-server/tests/lab/exits.sh
+            crates/gv-server/tests/hosts/Dockerfile
+            apps/gateway-vpn/src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
+      - name: SSH to the test host
+        env:
+          E2E_SSH_KEY: ${{ secrets.E2E_SSH_KEY }}
+          E2E_KNOWN_HOSTS: ${{ secrets.E2E_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$E2E_SSH_KEY" > "$HOME/.ssh/e2e"
+          chmod 600 "$HOME/.ssh/e2e"
+          printf '%s\n' "$E2E_KNOWN_HOSTS" > "$HOME/.ssh/e2e_known_hosts"
+          echo "GV_E2E_SSH=-i $HOME/.ssh/e2e -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/e2e_known_hosts -o StrictHostKeyChecking=yes" >> "$GITHUB_ENV"
+
+      - name: Smoke
+        env:
+          E2E_HOST: ${{ secrets.E2E_HOST }}
+          VERSION: ${{ inputs.version }}
+          PREVIOUS: ${{ inputs.previous }}
+        run: |
+          set -euo pipefail
+          args=(smoke)
+          if [ -n "$VERSION" ]; then args+=(--version "$VERSION"); fi
+          if [ -n "$PREVIOUS" ]; then args+=(--previous "$PREVIOUS"); fi
+          $Q bash crates/gv-server/tests/e2e/remote.sh "$E2E_HOST" "${args[@]}"
+
+      - name: Bench
+        if: inputs.bench
+        env:
+          E2E_HOST: ${{ secrets.E2E_HOST }}
+          VERSION: ${{ inputs.version }}
+        run: $Q bash crates/gv-server/tests/e2e/remote.sh "$E2E_HOST" bench --version "${VERSION:-latest}"
+
+      - name: Report
+        if: always()
+        run: |
+          for f in target/gv-e2e/latest-smoke.txt target/gv-e2e/latest-bench.txt; do
+            [ -f "$f" ] || continue
+            cat "$f"
+            { echo '```'; cat "$f"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload encrypted logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Forget the key
+        if: always()
+        run: rm -f "$HOME/.ssh/e2e" "$HOME/.ssh/e2e_known_hosts"
