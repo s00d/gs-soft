@@ -1,7 +1,10 @@
 # Manual only. Runs on the private s00d/gateway-soft-rs checked out here (public repo, free minutes).
-# Same rules as build-app.yml: read-only deploy key, no source-derived caches or artifacts, every
+# Same rules as build-app.yml: read-only deploy key, no artifacts but the encrypted log, every
 # command that can print source (compilers, test failures with code frames) runs through
-# ci/quiet.mjs, which hides the output and encrypts it for the owner on failure.
+# ci/quiet.mjs, which prints only progress (steps, counts, test results), hides the output and
+# encrypts it for the owner on failure. Jobs run in parallel: repo-wide checks, each app, and the
+# Rust workspace in two parts (ci/rust-part.mjs); the Rust parts cache target/ (runner only, the
+# cache is readable only by this repo's workflows), also after a red run.
 name: CI
 
 on:
@@ -20,7 +23,8 @@ env:
   Q: node ${{ github.workspace }}/.ci/ci/quiet.mjs
 
 jobs:
-  check:
+  repo:
+    name: repo-wide checks
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -47,44 +51,147 @@ jobs:
           node-version: 22
           cache: pnpm
 
+      - name: Install frontend dependencies
+        run: $Q pnpm install --frozen-lockfile
+
+      - name: Versions
+        run: $Q node scripts/check-versions.mjs
+
+      - name: IPC contract parity
+        run: $Q pnpm run contract:check
+
+      - name: Workspace deps
+        run: $Q pnpm run deps:check
+
+      - name: Rust wire boundary
+        run: $Q pnpm run wire:check
+
+      - name: Lint ui-kit and docs
+        run: $Q pnpm run lint:packages
+
+      - name: i18n locale parity
+        run: $Q pnpm i18n:check
+
+      - name: Package tests (plugin API, VPN SDK)
+        run: $Q pnpm --filter tauri-plugin-gateway-api --filter @gateway/vpn-sdk test
+
+      - name: Upload the encrypted log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  app:
+    name: app ${{ matrix.app }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [gateway-soft, gateway-phone, gateway-proxy, onlinesim, onlineproxy, gateway-vpn, "@gateway/app-core"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install frontend dependencies
+        run: $Q pnpm install --frozen-lockfile
+
+      - name: Check (format, lint, types, i18n)
+        run: $Q pnpm --filter "${{ matrix.app }}" run check
+
+      - name: Unit tests
+        run: $Q pnpm --filter "${{ matrix.app }}" test
+
+      - name: Build
+        if: matrix.app == 'gateway-soft'
+        run: $Q pnpm build
+
+      - name: Install Playwright Chromium
+        if: matrix.app == 'gateway-soft'
+        run: $Q pnpm exec playwright install chromium --with-deps
+
+      - name: Visual fixture smoke
+        if: matrix.app == 'gateway-soft'
+        working-directory: apps/gateway-soft
+        run: $Q pnpm exec playwright test ci-fixture-smoke
+
+      - name: Upload the encrypted log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  rust:
+    name: rust ${{ matrix.part }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [sim, vpn]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-targets: "false"
+          key: ci-${{ matrix.part }}
+          cache-on-failure: "true"
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libudev-dev libssl-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libasound2-dev libdbus-1-dev patchelf
 
-      - name: Install frontend dependencies
-        run: $Q pnpm install --frozen-lockfile
-
-      - name: Frontend check
-        run: $Q pnpm check
-
-      - name: Frontend build
-        run: $Q pnpm build
-
-      - name: Frontend unit tests
-        run: $Q pnpm test
-
-      - name: i18n locale parity
-        run: $Q pnpm i18n:check
-
-      - name: Install Playwright Chromium
-        run: $Q pnpm exec playwright install chromium --with-deps
-
-      - name: Visual fixture smoke
-        working-directory: apps/gateway-soft
-        run: $Q pnpm exec playwright test ci-fixture-smoke
-
+      # nextest, as the project's own gate: a process per test (tests set global loggers and panic hooks).
       - name: Rust tests
-        run: $Q cargo test --workspace --no-fail-fast
+        run: $Q cargo nextest run --no-fail-fast $(node .ci/ci/rust-part.mjs ${{ matrix.part }})
 
       - name: Cargo check Tauri shell
+        if: matrix.part == 'sim'
         run: $Q cargo check --manifest-path apps/gateway-soft/src-tauri/Cargo.toml
 
       - name: Upload the encrypted log
