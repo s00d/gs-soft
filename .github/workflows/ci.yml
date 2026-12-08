@@ -82,7 +82,7 @@ jobs:
         run: $Q pnpm exec playwright test ci-fixture-smoke
 
       - name: Rust tests
-        run: $Q cargo test --workspace
+        run: $Q cargo test --workspace --no-fail-fast
 
       - name: Cargo check Tauri shell
         run: $Q cargo check --manifest-path apps/gateway-soft/src-tauri/Cargo.toml
