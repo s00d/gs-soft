@@ -53,7 +53,7 @@ jobs:
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
-          # As build-app.yml: ARM Linux is cross-compiled (deb + rpm); armv7 bundles are uploaded by hand.
+          # As release.yml: ARM Linux is cross-compiled (deb + rpm); armv7 bundles are uploaded by hand.
           entries = [
               {"os": "macos", "platform": "macos-latest", "args": "--target universal-apple-darwin", "rust_targets": "aarch64-apple-darwin,x86_64-apple-darwin"},
               {"os": "linux", "platform": "ubuntu-22.04", "args": ""},
@@ -239,7 +239,7 @@ jobs:
             target/${TARGET}/release/bundle/deb/*.deb target/${TARGET}/release/bundle/deb/*.deb.sig \
             target/${TARGET}/release/bundle/rpm/*.rpm target/${TARGET}/release/bundle/rpm/*.rpm.sig
 
-  # As build-app.yml: after every desktop job (they all rewrite latest.json), add the linux-armv7 entries.
+  # As release.yml: after every desktop job (they all rewrite latest.json), add the linux-armv7 entries.
   armv7-updater:
     needs: [plan, release, build-desktop]
     if: ${{ !cancelled() && contains(needs.plan.outputs.matrix, 'linux-armv7') }}

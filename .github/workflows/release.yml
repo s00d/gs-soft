@@ -1,0 +1,626 @@
+# Manual only. Builds a Gateway Soft release of the private s00d/gateway-soft-rs here, in public, so Actions
+# minutes are free: the desktop app, the desktop UI for Android, Gateway Phone and Gateway Proxy in one run.
+# Nothing of the source may leak from this public repo:
+#  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
+#  - caches hold downloaded crate sources only (no target/);
+#  - build output goes through ci/quiet.mjs: hidden on success, encrypted for the owner on failure
+#    (compiler errors quote source lines); no workflow artifacts other than that encrypted log;
+#  - releases carry only the built binaries.
+#
+# One draft per version, made once by `plan` before any build: every build uploads into it by id, so parallel
+# builds can no longer each create their own draft. The builds do not write latest.json (they would race on
+# it); `updater` writes it once from the .sig files in the draft. Publishing the draft stays manual.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Comma-separated: macos, linux, linux-aarch64, linux-armv7, windows, windows-x86, windows-arm64, android, phone, proxy (empty = all); rebuild a part of the draft"
+        required: false
+        default: ""
+      ref:
+        description: "Branch, tag or full 40-char commit SHA to build (empty = the source's default branch)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+# Two runs of one version would race on the draft again.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  LOG_PUBLIC_KEY: ${{ secrets.LOG_PUBLIC_KEY }}
+  # btleplug (BLE ports) links libdbus on Linux.
+  LINUX_DEPS: libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev libssl-dev libudev-dev libasound2-dev libdbus-1-dev
+  RELEASE_BODY: See the assets to download this version and install.
+
+jobs:
+  # Picks what to build (`targets`; empty = all) and finds or makes the draft of the source's version.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      desktop: ${{ steps.plan.outputs.desktop }}
+      apk: ${{ steps.plan.outputs.apk }}
+      android: ${{ steps.plan.outputs.android }}
+      tag: ${{ steps.draft.outputs.tag }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+
+      - id: plan
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          # ARM Linux is cross-compiled: deb + rpm only (AppImage needs an ARM host).
+          # armv7: tauri-action looks for `_armv7` names, the bundler writes `armhf` / `armhfp`,
+          # so tauri-action only builds it and the "Upload the armv7 bundles" step uploads.
+          desktop = [
+              {"os": "macos", "platform": "macos-latest", "args": "--target universal-apple-darwin", "rust_targets": "aarch64-apple-darwin,x86_64-apple-darwin"},
+              {"os": "linux", "platform": "ubuntu-22.04", "args": ""},
+              {"os": "linux-aarch64", "platform": "ubuntu-22.04", "args": "--target aarch64-unknown-linux-gnu --bundles deb,rpm", "rust_targets": "aarch64-unknown-linux-gnu", "deb_arch": "arm64", "gnu": "aarch64-linux-gnu"},
+              {"os": "linux-armv7", "platform": "ubuntu-22.04", "args": "--target armv7-unknown-linux-gnueabihf --bundles deb,rpm", "rust_targets": "armv7-unknown-linux-gnueabihf", "deb_arch": "armhf", "gnu": "arm-linux-gnueabihf", "manual_upload": True},
+              {"os": "windows", "platform": "windows-latest", "args": ""},
+              {"os": "windows-x86", "platform": "windows-latest", "args": "--target i686-pc-windows-msvc", "rust_targets": "i686-pc-windows-msvc"},
+              {"os": "windows-arm64", "platform": "windows-latest", "args": "--target aarch64-pc-windows-msvc --bundles nsis", "rust_targets": "aarch64-pc-windows-msvc"},
+          ]
+          apk = [
+              {"name": "phone", "app": "gateway-phone", "title": "Gateway Phone"},
+              {"name": "proxy", "app": "gateway-proxy", "title": "Gateway Proxy"},
+          ]
+          wanted = {t.strip() for t in os.environ.get("TARGETS", "").split(",") if t.strip()}
+          known = {e["os"] for e in desktop} | {e["name"] for e in apk} | {"android"}
+          if wanted - known:
+              raise SystemExit(f"unknown targets: {sorted(wanted - known)}")
+          pick = lambda key: not wanted or key in wanted
+          d = [e for e in desktop if pick(e["os"])]
+          a = [e for e in apk if pick(e["name"])]
+          print("desktop=" + (json.dumps({"include": d}) if d else ""))
+          print("apk=" + (json.dumps({"include": a}) if a else ""))
+          print("android=" + ("true" if pick("android") else ""))
+          PY
+
+      - id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          TAG="v$(node -p "require('./package.json').version")"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          found="$(gh api "repos/$REPO/releases?per_page=100" --jq "[.[] | select(.tag_name == \"$TAG\") | {id, draft}]")"
+          count="$(jq length <<<"$found")"
+          if [ "$count" -gt 1 ]; then
+            echo "::error::$count releases have the tag $TAG: keep one"; exit 1
+          fi
+          if [ "$count" -eq 1 ]; then
+            if [ "$(jq '.[0].draft' <<<"$found")" != "true" ]; then
+              echo "::error::$TAG is already published: bump the version first"; exit 1
+            fi
+            id="$(jq '.[0].id' <<<"$found")"
+          else
+            id="$(gh api "repos/$REPO/releases" -f tag_name="$TAG" -f name="Gateway Soft $TAG" \
+              -f body="$RELEASE_BODY" -F draft=true -F prerelease=false --jq .id)"
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          echo "draft $TAG: $id"
+
+  desktop:
+    needs: plan
+    if: needs.plan.outputs.desktop != ''
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.desktop) }}
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
+        shell: bash
+        env:
+          TARGETS: ${{ matrix.rust_targets }}
+        run: |
+          set -euo pipefail
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
+
+      # Downloaded crate sources only, one cache for every build: compiled target/ differs per target (~1 GB
+      # each), and eleven of them overflow the repo's 10 GB, evicting each other and CI's caches.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          cache-targets: "false"
+
+      - name: Install dependencies (Linux amd64)
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $LINUX_DEPS patchelf
+
+      - name: Install cross dependencies (Linux ARM)
+        if: matrix.deb_arch
+        env:
+          ARCH: ${{ matrix.deb_arch }}
+          GNU: ${{ matrix.gnu }}
+        run: |
+          # Existing mirrors carry amd64 only: pin them, add ports.ubuntu.com for the target arch.
+          sudo sed -i -E 's/^deb (https?|mirror)/deb [arch=amd64] \1/' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true
+          CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          for suite in "$CODENAME" "$CODENAME-updates" "$CODENAME-security"; do
+            echo "deb [arch=$ARCH] http://ports.ubuntu.com/ubuntu-ports $suite main restricted universe multiverse"
+          done | sudo tee /etc/apt/sources.list.d/ports.list
+          sudo dpkg --add-architecture "$ARCH"
+          sudo apt-get update
+          sudo apt-get install -y "gcc-$GNU" "g++-$GNU" pkg-config patchelf \
+            $(for p in $LINUX_DEPS libgtk-3-dev; do echo "$p:$ARCH"; done)
+          TARGET="${{ matrix.rust_targets }}"
+          T="${TARGET//-/_}"
+          {
+            echo "PKG_CONFIG_ALLOW_CROSS=1"
+            echo "PKG_CONFIG_SYSROOT_DIR=/usr/$GNU/"
+            echo "PKG_CONFIG_PATH=/usr/lib/$GNU/pkgconfig"
+            echo "CC_${T}=$GNU-gcc"
+            echo "CXX_${T}=$GNU-g++"
+            echo "CARGO_TARGET_${T^^}_LINKER=$GNU-gcc"
+          } >> "$GITHUB_ENV"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build workspace Tauri plugins
+        run: node .ci/ci/quiet.mjs pnpm run build:plugins
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tauriScript: node ${{ github.workspace }}/.ci/ci/quiet.mjs pnpm tauri
+          projectPath: apps/gateway-soft
+          releaseId: ${{ !matrix.manual_upload && needs.plan.outputs.release_id || '' }}
+          tagName: ${{ !matrix.manual_upload && needs.plan.outputs.tag || '' }}
+          releaseDraft: true
+          uploadUpdaterJson: false
+          args: ${{ matrix.args }}
+
+      - name: Upload the armv7 bundles
+        if: matrix.manual_upload
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          DIR: target/${{ matrix.rust_targets }}/release/bundle
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(find "$DIR/deb" "$DIR/rpm" -type f \( -name '*.deb' -o -name '*.deb.sig' -o -name '*.rpm' -o -name '*.rpm.sig' \))
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no armv7 bundles"; exit 1; }
+          gh release upload "$TAG" -R "$REPO" --clobber "${files[@]}"
+
+      - name: Upload the encrypted build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # The desktop UI as an Android APK (apps/gateway-soft).
+  android:
+    needs: plan
+    if: needs.plan.outputs.android != ''
+    runs-on: ubuntu-22.04
+    steps:
+      # Four Android targets in release overflow the runner's ~14 GB free disk; drop toolchains
+      # this job never uses.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/lib/heroku
+          df -h /
+
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # The default also installs the legacy `tools` package, gone from cmdline-tools 16+.
+          packages: platform-tools
+
+      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
+        shell: bash
+        env:
+          TARGETS: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
+        run: |
+          set -euo pipefail
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
+
+      - name: Configure NDK toolchain for C cross-builds (ring, mlua)
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_NDK_HOME:-}" ] && [ -d "$ANDROID_NDK_HOME" ]; then
+            NDK_PATH="$ANDROID_NDK_HOME"
+          elif [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -d "$ANDROID_NDK_ROOT" ]; then
+            NDK_PATH="$ANDROID_NDK_ROOT"
+          else
+            NDK_PATH="$(ls -d "$ANDROID_HOME"/ndk/*/ 2>/dev/null | sort -V | tail -n1)"
+            NDK_PATH="${NDK_PATH%/}"
+          fi
+          if [ -z "$NDK_PATH" ] || [ ! -d "$NDK_PATH" ]; then
+            echo "Could not locate Android NDK" >&2
+            exit 1
+          fi
+          NDK_BIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "Using NDK at $NDK_PATH"
+          echo "$NDK_BIN" >> "$GITHUB_PATH"
+          {
+            echo "ANDROID_NDK_HOME=$NDK_PATH"
+            echo "ANDROID_NDK_ROOT=$NDK_PATH"
+            echo "NDK_HOME=$NDK_PATH"
+          } >> "$GITHUB_ENV"
+          for triple in \
+            aarch64-linux-android \
+            armv7a-linux-androideabi \
+            armv7-linux-androideabi \
+            i686-linux-android \
+            x86_64-linux-android; do
+            for tool in ar ranlib nm strip; do
+              target="$NDK_BIN/$triple-$tool"
+              if [ ! -e "$target" ]; then
+                ln -sf "$NDK_BIN/llvm-$tool" "$target"
+              fi
+            done
+          done
+          API=24
+          {
+            echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android${API}-clang"
+            echo "CXX_aarch64_linux_android=$NDK_BIN/aarch64-linux-android${API}-clang++"
+            echo "CC_armv7_linux_androideabi=$NDK_BIN/armv7a-linux-androideabi${API}-clang"
+            echo "CXX_armv7_linux_androideabi=$NDK_BIN/armv7a-linux-androideabi${API}-clang++"
+            echo "CC_i686_linux_android=$NDK_BIN/i686-linux-android${API}-clang"
+            echo "CXX_i686_linux_android=$NDK_BIN/i686-linux-android${API}-clang++"
+            echo "CC_x86_64_linux_android=$NDK_BIN/x86_64-linux-android${API}-clang"
+            echo "CXX_x86_64_linux_android=$NDK_BIN/x86_64-linux-android${API}-clang++"
+            for t in aarch64_linux_android armv7_linux_androideabi i686_linux_android x86_64_linux_android; do
+              echo "AR_${t}=$NDK_BIN/llvm-ar"
+              echo "RANLIB_${t}=$NDK_BIN/llvm-ranlib"
+            done
+            echo "OPENSSL_STATIC=1"
+          } >> "$GITHUB_ENV"
+
+      # Downloaded crate sources only, one cache for every build: compiled target/ differs per target (~1 GB
+      # each), and eleven of them overflow the repo's 10 GB, evicting each other and CI's caches.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          cache-targets: "false"
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      - name: Build workspace Tauri plugins
+        run: node .ci/ci/quiet.mjs pnpm run build:plugins
+
+      - name: Prepare Tauri CLI shim for Android Gradle task
+        working-directory: apps/gateway-soft
+        run: |
+          cat > src-tauri/tauri <<'EOF'
+          #!/usr/bin/env node
+          import { createRequire } from "node:module";
+          const require = createRequire(import.meta.url);
+          require("../node_modules/@tauri-apps/cli/tauri.js");
+          EOF
+          chmod +x src-tauri/tauri
+
+      # Same release key as Gateway Phone: updates (self-update included) install only over an APK
+      # signed with it.
+      - name: Release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: apps/gateway-soft/src-tauri/gen/android
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "::warning::Signing secrets are not set: the APK will be UNSIGNED (Android refuses to install it)."
+            exit 0
+          fi
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > release.jks
+          {
+            echo "storeFile=release.jks"
+            echo "storePassword=${ANDROID_KEY_PASSWORD}"
+            echo "keyAlias=${ANDROID_KEY_ALIAS}"
+            echo "keyPassword=${ANDROID_KEY_PASSWORD}"
+          } > keystore.properties
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tauriScript: node ${{ github.workspace }}/.ci/ci/quiet.mjs pnpm tauri
+          projectPath: apps/gateway-soft
+          releaseId: ${{ needs.plan.outputs.release_id }}
+          tagName: ${{ needs.plan.outputs.tag }}
+          releaseDraft: true
+          uploadUpdaterJson: false
+          mobile: android
+          args: --apk
+          # APKs go to the release; workflow artifacts only duplicated them and ate the storage quota.
+          uploadWorkflowArtifacts: false
+
+      - name: Upload the encrypted build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Remove the keystore
+        if: always()
+        run: rm -f apps/gateway-soft/src-tauri/gen/android/release.jks apps/gateway-soft/src-tauri/gen/android/keystore.properties
+
+  # Gateway Phone and Gateway Proxy APKs: the same build, each its own app.
+  apk:
+    needs: plan
+    if: needs.plan.outputs.apk != ''
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.apk) }}
+    name: ${{ matrix.title }} APK
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          # The default also installs the legacy `tools` package, gone from cmdline-tools 16+.
+          packages: platform-tools
+
+      - name: Install the Android NDK
+        run: |
+          set -euo pipefail
+          sdkmanager --install "ndk;28.1.13356709"
+          NDK="$ANDROID_HOME/ndk/28.1.13356709"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "NDK_HOME=$NDK"
+            echo "ANDROID_NDK_HOME=$NDK"
+            # rustls/ring is the only C code (no OpenSSL): it needs the NDK clang per target.
+            echo "CC_aarch64_linux_android=$BIN/aarch64-linux-android26-clang"
+            echo "AR_aarch64_linux_android=$BIN/llvm-ar"
+            echo "RANLIB_aarch64_linux_android=$BIN/llvm-ranlib"
+            echo "CC_armv7_linux_androideabi=$BIN/armv7a-linux-androideabi26-clang"
+            echo "AR_armv7_linux_androideabi=$BIN/llvm-ar"
+            echo "RANLIB_armv7_linux_androideabi=$BIN/llvm-ranlib"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
+        shell: bash
+        env:
+          TARGETS: aarch64-linux-android,armv7-linux-androideabi
+        run: |
+          set -euo pipefail
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
+
+      # Downloaded crate sources only, one cache for every build: compiled target/ differs per target (~1 GB
+      # each), and eleven of them overflow the repo's 10 GB, evicting each other and CI's caches.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+          cache-targets: "false"
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      # Gradle's rustBuild task calls the Tauri CLI shim committed in apps/<app>/src-tauri/tauri.
+
+      - name: Release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: apps/${{ matrix.app }}/src-tauri/gen/android
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "::warning::Signing secrets are not set: the APK will be UNSIGNED (Android refuses to install it)."
+            exit 0
+          fi
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > release.jks
+          {
+            echo "storeFile=release.jks"
+            echo "storePassword=${ANDROID_KEY_PASSWORD}"
+            echo "keyAlias=${ANDROID_KEY_ALIAS}"
+            echo "keyPassword=${ANDROID_KEY_PASSWORD}"
+          } > keystore.properties
+          echo "Release signing configured (alias ${ANDROID_KEY_ALIAS})."
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tauriScript: node ${{ github.workspace }}/.ci/ci/quiet.mjs pnpm tauri
+          projectPath: apps/${{ matrix.app }}
+          mobile: android
+          args: --apk --target aarch64 --target armv7
+          releaseId: ${{ needs.plan.outputs.release_id }}
+          tagName: ${{ needs.plan.outputs.tag }}
+          releaseDraft: true
+          uploadUpdaterJson: false
+          # APKs go to the release; workflow artifacts only duplicated them and ate the storage quota.
+          uploadWorkflowArtifacts: false
+
+      - name: Upload the encrypted build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}-${{ matrix.name }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Remove the keystore
+        if: always()
+        run: rm -f apps/${{ matrix.app }}/src-tauri/gen/android/release.jks apps/${{ matrix.app }}/src-tauri/gen/android/keystore.properties
+
+  # latest.json for the desktop updater, written once after every desktop job from the .sig files in the
+  # draft (a partial rebuild keeps the platforms already there). Asset API URLs, as tauri-action writes
+  # them: stable when the draft is published.
+  updater:
+    needs: [plan, desktop]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write latest.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_ID: ${{ needs.plan.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p rel && cd rel
+          gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" --paginate \
+            --jq '.[] | select(.name | endswith(".sig")) | "\(.id) \(.name)"' |
+            while read -r id name; do
+              gh api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$id" > "$name"
+            done
+          gh api "repos/$REPO/releases/$RELEASE_ID/assets?per_page=100" --paginate --jq '.[] | {name, url}' | jq -s . > assets.json
+          python3 - <<'PY'
+          import datetime, glob, json, os, re
+          assets = {a["name"]: a["url"] for a in json.load(open("assets.json"))}
+          # Bundle name ending → updater keys (the first key of each group is the bare platform key: msi
+          # before nsis on Windows, AppImage on x86_64 Linux, deb on ARM Linux, as tauri-action writes).
+          table = [
+              (r"_universal\.app\.tar\.gz", ["darwin-aarch64", "darwin-x86_64", "darwin-universal", "darwin-aarch64-app", "darwin-x86_64-app", "darwin-universal-app"]),
+              (r"_amd64\.AppImage", ["linux-x86_64", "linux-x86_64-appimage"]),
+              (r"_amd64\.deb", ["linux-x86_64-deb"]),
+              (r"-1\.x86_64\.rpm", ["linux-x86_64-rpm"]),
+              (r"_arm64\.deb", ["linux-aarch64", "linux-aarch64-deb"]),
+              (r"-1\.aarch64\.rpm", ["linux-aarch64-rpm"]),
+              (r"_armhf\.deb", ["linux-armv7", "linux-armv7-deb"]),
+              (r"-1\.armhfp\.rpm", ["linux-armv7-rpm"]),
+              (r"_x64_en-US\.msi", ["windows-x86_64", "windows-x86_64-msi"]),
+              (r"_x64-setup\.exe", ["windows-x86_64-nsis"]),
+              (r"_x86_en-US\.msi", ["windows-i686", "windows-i686-msi"]),
+              (r"_x86-setup\.exe", ["windows-i686-nsis"]),
+              (r"_arm64-setup\.exe", ["windows-aarch64", "windows-aarch64-nsis"]),
+          ]
+          platforms = {}
+          for sig in sorted(glob.glob("*.sig")):
+              bundle = sig[: -len(".sig")]
+              keys = next((k for pattern, k in table if re.search(pattern + "$", bundle)), None)
+              if keys is None:
+                  raise SystemExit(f"{sig}: no updater platform for this bundle")
+              if bundle not in assets:
+                  raise SystemExit(f"{bundle} is not in the draft, only its .sig")
+              entry = {"signature": open(sig).read().strip(), "url": assets[bundle]}
+              for key in keys:
+                  platforms.setdefault(key, entry)
+          if not platforms:
+              raise SystemExit("no .sig in the draft: the desktop bundles were not signed")
+          manifest = {
+              "version": os.environ["TAG"].removeprefix("v"),
+              "notes": os.environ["RELEASE_BODY"],
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+              "platforms": platforms,
+          }
+          json.dump(manifest, open("latest.json", "w"), indent=2)
+          print("platforms:", ", ".join(sorted(platforms)))
+          PY
+          gh release upload "$TAG" -R "$REPO" --clobber latest.json
