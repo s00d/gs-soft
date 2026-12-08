@@ -2,8 +2,8 @@
 # Same rules as build-app.yml: read-only deploy key, no artifacts but the encrypted log, every
 # command that can print source (compilers, test failures with code frames) runs through
 # ci/quiet.mjs, which prints only progress (steps, counts, test results), hides the output and
-# encrypts it for the owner on failure. Jobs run in parallel: repo-wide checks, each app, and the
-# Rust workspace in two parts (ci/rust-part.mjs); the Rust parts cache target/ (runner only, the
+# encrypts it for the owner on failure. Jobs run in parallel: the frontend (a few minutes, one job) and
+# the Rust workspace in two parts (ci/rust-part.mjs); the Rust parts cache target/ (runner only, the
 # cache is readable only by this repo's workflows), also after a red run.
 name: CI
 
@@ -23,8 +23,7 @@ env:
   Q: node ${{ github.workspace }}/.ci/ci/quiet.mjs
 
 jobs:
-  repo:
-    name: repo-wide checks
+  frontend:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
@@ -54,87 +53,22 @@ jobs:
       - name: Install frontend dependencies
         run: $Q pnpm install --frozen-lockfile
 
-      - name: Versions
-        run: $Q node scripts/check-versions.mjs
+      - name: Check (versions, contract, deps, wire, every app, packages)
+        run: $Q pnpm check
 
-      - name: IPC contract parity
-        run: $Q pnpm run contract:check
+      - name: Build
+        run: $Q pnpm build
 
-      - name: Workspace deps
-        run: $Q pnpm run deps:check
-
-      - name: Rust wire boundary
-        run: $Q pnpm run wire:check
-
-      - name: Lint ui-kit and docs
-        run: $Q pnpm run lint:packages
+      - name: Unit tests
+        run: $Q pnpm test
 
       - name: i18n locale parity
         run: $Q pnpm i18n:check
 
-      - name: Package tests (plugin API, VPN SDK)
-        run: $Q pnpm --filter tauri-plugin-gateway-api --filter @gateway/vpn-sdk test
-
-      - name: Upload the encrypted log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-${{ github.job }}-${{ strategy.job-index }}
-          path: ${{ runner.temp }}/build-logs/
-          if-no-files-found: ignore
-          retention-days: 3
-
-  app:
-    name: app ${{ matrix.app }}
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        app: [gateway-soft, gateway-phone, gateway-proxy, onlinesim, onlineproxy, gateway-vpn, "@gateway/app-core"]
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: s00d/gateway-soft-rs
-          ref: ${{ inputs.ref }}
-          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          persist-credentials: false
-
-      - uses: actions/checkout@v4
-        with:
-          path: .ci
-          sparse-checkout: ci
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9.15.9
-          run_install: false
-
-      - name: Install Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Install frontend dependencies
-        run: $Q pnpm install --frozen-lockfile
-
-      - name: Check (format, lint, types, i18n)
-        run: $Q pnpm --filter "${{ matrix.app }}" run check
-
-      - name: Unit tests
-        run: $Q pnpm --filter "${{ matrix.app }}" test
-
-      - name: Build
-        if: matrix.app == 'gateway-soft'
-        run: $Q pnpm build
-
       - name: Install Playwright Chromium
-        if: matrix.app == 'gateway-soft'
         run: $Q pnpm exec playwright install chromium --with-deps
 
       - name: Visual fixture smoke
-        if: matrix.app == 'gateway-soft'
         working-directory: apps/gateway-soft
         run: $Q pnpm exec playwright test ci-fixture-smoke
 
