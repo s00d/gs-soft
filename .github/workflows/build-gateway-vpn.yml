@@ -12,7 +12,7 @@
 #    regenerates SHA256SUMS.
 # Nothing of the source may leak from this public repo:
 #  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
-#  - no caches of source-derived files (rust-cache keeps the crates registry only, not target/);
+#  - caches hold third-party dependencies only: rust-cache removes the workspace crates (vendor/ too) from target/ before saving;
 #  - build output goes through ci/quiet.mjs: hidden on success, encrypted for the owner on failure
 #    (compiler errors quote source lines); no workflow artifacts other than that encrypted log;
 #  - releases carry only the built binaries.
@@ -166,7 +166,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: vpn-${{ matrix.os }}
-          cache-targets: "false"
 
       - name: Install dependencies (Linux amd64)
         if: matrix.os == 'linux'
@@ -350,7 +349,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: vpn-android
-          cache-targets: "false"
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -539,7 +537,6 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: vpn-server-${{ matrix.triple }}
-          cache-targets: "false"
 
       - name: Build gateway-vpn-server
         if: steps.has.outputs.skip != 'true'
