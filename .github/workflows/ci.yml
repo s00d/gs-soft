@@ -3,7 +3,7 @@
 # command that can print source (compilers, test failures with code frames) runs through
 # ci/quiet.mjs, which prints only progress (steps, counts, test results), hides the output and
 # encrypts it for the owner on failure. Jobs run in parallel: the frontend (a few minutes, one job) and
-# the Rust workspace in two parts (ci/rust-part.mjs); the Rust parts cache target/ (runner only, the
+# the Rust workspace in one part per program (ci/rust-part.mjs: soft, phone, proxy, vpn, reseller); the Rust parts cache target/ (runner only, the
 # cache is readable only by this repo's workflows), also after a red run.
 name: CI
 
@@ -87,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [sim, vpn]
+        part: [soft, phone, proxy, vpn, reseller]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -125,7 +125,7 @@ jobs:
         run: $Q cargo nextest run --no-fail-fast $(node .ci/ci/rust-part.mjs ${{ matrix.part }})
 
       - name: Cargo check Tauri shell
-        if: matrix.part == 'sim'
+        if: matrix.part == 'soft'
         run: $Q cargo check --manifest-path apps/gateway-soft/src-tauri/Cargo.toml
 
       - name: Upload the encrypted log
