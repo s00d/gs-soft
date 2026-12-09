@@ -2,7 +2,7 @@
 # minutes are free: the desktop app, the desktop UI for Android, Gateway Phone and Gateway Proxy in one run.
 # Nothing of the source may leak from this public repo:
 #  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
-#  - caches hold downloaded crate sources only (no target/);
+#  - no Actions caches (turned off 2026-12-09: the storage quota);
 #  - build output goes through ci/quiet.mjs: hidden on success, encrypted for the owner on failure
 #    (compiler errors quote source lines); no workflow artifacts other than that encrypted log;
 #  - releases carry only the built binaries.
@@ -148,7 +148,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
         shell: bash
@@ -158,13 +157,6 @@ jobs:
           set -euo pipefail
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
-
-      # Downloaded crate sources only, one cache for every build: compiled target/ differs per target (~1 GB
-      # each), and eleven of them overflow the repo's 10 GB, evicting each other and CI's caches.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release
-          cache-targets: "false"
 
       - name: Install dependencies (Linux amd64)
         if: matrix.os == 'linux'
@@ -277,7 +269,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Install Java
         uses: actions/setup-java@v4
@@ -352,13 +343,6 @@ jobs:
             done
             echo "OPENSSL_STATIC=1"
           } >> "$GITHUB_ENV"
-
-      # Downloaded crate sources only, one cache for every build: compiled target/ differs per target (~1 GB
-      # each), and eleven of them overflow the repo's 10 GB, evicting each other and CI's caches.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release
-          cache-targets: "false"
 
       - name: Install frontend dependencies
         run: pnpm install
@@ -458,7 +442,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - uses: actions/setup-java@v4
         with:
@@ -496,13 +479,6 @@ jobs:
           set -euo pipefail
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
-
-      # Downloaded crate sources only, one cache for every build: compiled target/ differs per target (~1 GB
-      # each), and eleven of them overflow the repo's 10 GB, evicting each other and CI's caches.
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release
-          cache-targets: "false"
 
       - name: Install frontend dependencies
         run: pnpm install

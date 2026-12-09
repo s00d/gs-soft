@@ -12,7 +12,7 @@
 #    regenerates SHA256SUMS.
 # Nothing of the source may leak from this public repo:
 #  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
-#  - caches hold third-party dependencies only: rust-cache removes the workspace crates (vendor/ too) from target/ before saving;
+#  - no Actions caches (turned off 2026-12-09: the storage quota);
 #  - build output goes through ci/quiet.mjs: hidden on success, encrypted for the owner on failure
 #    (compiler errors quote source lines); no workflow artifacts other than that encrypted log;
 #  - releases carry only the built binaries.
@@ -152,7 +152,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
         shell: bash
@@ -162,10 +161,6 @@ jobs:
           set -euo pipefail
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: vpn-${{ matrix.os }}
 
       - name: Install dependencies (Linux amd64)
         if: matrix.os == 'linux'
@@ -309,7 +304,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - uses: actions/setup-java@v4
         with:
@@ -345,10 +339,6 @@ jobs:
           set -euo pipefail
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: vpn-android
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -532,11 +522,6 @@ jobs:
           set -euo pipefail
           ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$ch" --profile minimal --target "$TARGETS"
-
-      - if: steps.has.outputs.skip != 'true' && matrix.triple
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: vpn-server-${{ matrix.triple }}
 
       - name: Build gateway-vpn-server
         if: steps.has.outputs.skip != 'true'

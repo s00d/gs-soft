@@ -3,8 +3,8 @@
 # command that can print source (compilers, test failures with code frames) runs through
 # ci/quiet.mjs, which prints only progress (steps, counts, test results), hides the output and
 # encrypts it for the owner on failure. Jobs run in parallel: the frontend (a few minutes, one job) and
-# the Rust workspace in one part per program (ci/rust-part.mjs: soft, phone, proxy, vpn, reseller); the Rust parts cache target/ (runner only, the
-# cache is readable only by this repo's workflows), also after a red run.
+# the Rust workspace in one part per program (ci/rust-part.mjs: soft, phone, proxy, vpn, reseller).
+# No Actions caches (turned off 2026-12-09: the storage quota).
 name: CI
 
 on:
@@ -48,7 +48,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
 
       - name: Install frontend dependencies
         run: $Q pnpm install --frozen-lockfile
@@ -109,11 +108,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ci-${{ matrix.part }}
-          cache-on-failure: "true"
 
       - name: Install system dependencies
         run: |
