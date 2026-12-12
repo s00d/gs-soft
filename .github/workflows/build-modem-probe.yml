@@ -1,0 +1,257 @@
+# Manual only. Builds modem-probe (crates/gs-modem-probe of the private s00d/gateway-soft-rs, ADR-0082 there) here,
+# in public, so Actions minutes are free: a read-only console program a customer runs against an unknown modem; its
+# report is used to add or fix modem profiles. Its own release `modem-probe-v<crate version>` (the crate's own
+# version, not the app's), a PUBLIC PRERELEASE that is never "latest": Gateway Soft's `releases/latest` (its desktop
+# and Android updaters, install scripts, site) must never see it. Assets: one bare binary per platform,
+# `modem-probe-<os>-<arch>[.exe]`, and SHA256SUMS; no .sig, no updater (the tool has no self-update).
+#  - Linux: glibc builds on ubuntu-22.04 (glibc 2.35, as the desktop app), dynamically linked to libudev.so.1
+#    (serialport's default `libudev` feature: the USB VID / PID / strings of each port); no static musl libudev.
+#  - macOS: one universal binary (lipo), ad-hoc signed: there is no Developer ID in this repo (the desktop jobs do
+#    not sign or notarize either), so Gatekeeper asks once (Privacy & Security → Open Anyway).
+#  - Windows: unsigned, as the desktop bundles: SmartScreen asks once (More info → Run anyway).
+# A draft until every platform is in it, then published. A published version is refused: bump the crate version.
+# Nothing of the source may leak from this public repo:
+#  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
+#  - no Actions caches;
+#  - build output goes through ci/quiet.mjs: hidden on success, encrypted for the owner on failure
+#    (compiler errors quote source lines); no workflow artifacts other than that encrypted log;
+#  - the release carries only the built binaries.
+name: Build modem-probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Comma-separated: windows-x64, windows-x86, windows-arm64, macos-universal, linux-x86_64, linux-aarch64, linux-armv7 (empty = all); rebuild a part of the draft"
+        required: false
+        default: ""
+      ref:
+        description: "Branch, tag or full 40-char commit SHA to build (empty = the source's default branch)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+# Two runs of one version would race on the draft.
+concurrency:
+  group: modem-probe
+  cancel-in-progress: false
+
+env:
+  LOG_PUBLIC_KEY: ${{ secrets.LOG_PUBLIC_KEY }}
+
+jobs:
+  # Picks the matrix (`targets`; empty = all), reads the crate version, finds or creates the draft once.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tag: ${{ steps.release.outputs.tag }}
+      id: ${{ steps.release.outputs.id }}
+    steps:
+      - id: plan
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          entries = [
+              {"name": "windows-x64", "runner": "windows-latest", "triples": "x86_64-pc-windows-msvc", "asset": "modem-probe-windows-x64.exe"},
+              {"name": "windows-x86", "runner": "windows-latest", "triples": "i686-pc-windows-msvc", "asset": "modem-probe-windows-x86.exe"},
+              {"name": "windows-arm64", "runner": "windows-latest", "triples": "aarch64-pc-windows-msvc", "asset": "modem-probe-windows-arm64.exe"},
+              {"name": "macos-universal", "runner": "macos-latest", "triples": "aarch64-apple-darwin,x86_64-apple-darwin", "asset": "modem-probe-macos-universal"},
+              {"name": "linux-x86_64", "runner": "ubuntu-22.04", "triples": "x86_64-unknown-linux-gnu", "asset": "modem-probe-linux-x86_64"},
+              {"name": "linux-aarch64", "runner": "ubuntu-22.04", "triples": "aarch64-unknown-linux-gnu", "asset": "modem-probe-linux-aarch64", "deb_arch": "arm64", "gnu": "aarch64-linux-gnu"},
+              {"name": "linux-armv7", "runner": "ubuntu-22.04", "triples": "armv7-unknown-linux-gnueabihf", "asset": "modem-probe-linux-armv7", "deb_arch": "armhf", "gnu": "arm-linux-gnueabihf"},
+          ]
+          wanted = {t.strip() for t in os.environ.get("TARGETS", "").split(",") if t.strip()}
+          unknown = wanted - {e["name"] for e in entries}
+          if unknown:
+              raise SystemExit(f"unknown targets: {sorted(unknown)}")
+          print("matrix=" + json.dumps({"include": [e for e in entries if not wanted or e["name"] in wanted]}))
+          PY
+
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: crates/gs-modem-probe/Cargo.toml
+          sparse-checkout-cone-mode: false
+
+      - id: release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' crates/gs-modem-probe/Cargo.toml | head -n1)"
+          [ -n "$VERSION" ] || { echo "::error::no version in crates/gs-modem-probe/Cargo.toml"; exit 1; }
+          TAG="modem-probe-v${VERSION}"
+          FOUND="$(gh api --paginate "repos/$REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name == \"$TAG\") | \"\(.id) \(.draft)\"")"
+          FOUND="${FOUND%%$'\n'*}"
+          if [ -n "$FOUND" ]; then
+            read -r ID DRAFT <<<"$FOUND"
+            if [ "$DRAFT" != "true" ]; then
+              echo "::error::$TAG is already published: bump the version in crates/gs-modem-probe/Cargo.toml."
+              exit 1
+            fi
+            echo "Reusing the draft $TAG ($ID)."
+          else
+            ID="$(gh api -X POST "repos/$REPO/releases" \
+              -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+              -f name="modem-probe v${VERSION}" \
+              -f body="modem-probe ${VERSION}: a read-only console program that asks a modem a catalog of AT commands and writes a report (.md, .json, .corpus.json). Download the file for your OS and run it in a terminal (Linux and macOS: chmod +x first). Linux needs libudev.so.1 (every systemd distro has it). macOS: the binary is not notarized, so allow it once in System Settings → Privacy & Security (or xattr -d com.apple.quarantine <file>). Windows: SmartScreen asks once (More info → Run anyway). SHA256SUMS lists the files." \
+              -F draft=true -F prerelease=true -f make_latest=false --jq .id)"
+            echo "Created the draft $TAG ($ID)."
+          fi
+          { echo "id=$ID"; echo "tag=$TAG"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
+        env:
+          TARGETS: ${{ matrix.triples }}
+        run: |
+          set -euo pipefail
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal --target "$TARGETS"
+
+      - name: Install libudev (Linux amd64)
+        if: matrix.name == 'linux-x86_64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libudev-dev pkg-config
+
+      # As release.yml's ARM Linux jobs: the ports archive for the target arch, its libudev, the cross gcc
+      # (the linker is named in the source's .cargo/config.toml).
+      - name: Install cross dependencies (Linux ARM)
+        if: matrix.deb_arch
+        env:
+          ARCH: ${{ matrix.deb_arch }}
+          GNU: ${{ matrix.gnu }}
+          TARGET: ${{ matrix.triples }}
+        run: |
+          set -euo pipefail
+          sudo sed -i -E 's/^deb (https?|mirror)/deb [arch=amd64] \1/' /etc/apt/sources.list /etc/apt/sources.list.d/*.list 2>/dev/null || true
+          CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          for suite in "$CODENAME" "$CODENAME-updates" "$CODENAME-security"; do
+            echo "deb [arch=$ARCH] http://ports.ubuntu.com/ubuntu-ports $suite main restricted universe multiverse"
+          done | sudo tee /etc/apt/sources.list.d/ports.list
+          sudo dpkg --add-architecture "$ARCH"
+          sudo apt-get update
+          sudo apt-get install -y "gcc-$GNU" pkg-config "libudev-dev:$ARCH"
+          T="${TARGET//-/_}"
+          {
+            echo "PKG_CONFIG_ALLOW_CROSS=1"
+            echo "PKG_CONFIG_SYSROOT_DIR=/usr/$GNU/"
+            echo "PKG_CONFIG_PATH=/usr/lib/$GNU/pkgconfig"
+            echo "CC_${T}=$GNU-gcc"
+            echo "CARGO_TARGET_${T^^}_LINKER=$GNU-gcc"
+          } >> "$GITHUB_ENV"
+
+      - name: Build modem-probe
+        env:
+          TRIPLES: ${{ matrix.triples }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          IFS=, read -ra triples <<<"$TRIPLES"
+          built=()
+          for t in "${triples[@]}"; do
+            node .ci/ci/quiet.mjs cargo build --release --locked -p gs-modem-probe --bin modem-probe --target "$t"
+            exe=target/$t/release/modem-probe
+            [[ "$t" == *windows* ]] && exe="$exe.exe"
+            built+=("$exe")
+          done
+          if [ "${#built[@]}" -gt 1 ]; then
+            lipo -create -output "dist/$ASSET" "${built[@]}"
+          else
+            cp "${built[0]}" "dist/$ASSET"
+          fi
+          # macOS: an ad-hoc signature over the universal file (an arm64 binary must carry one to run at all).
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            codesign --force --sign - "dist/$ASSET"
+            lipo -archs "dist/$ASSET"
+          fi
+          chmod +x "dist/$ASSET"
+          ls -l "dist/$ASSET"
+
+      - name: Upload into the draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          ASSET: ${{ matrix.asset }}
+        # -R: the workspace is the gateway-soft-rs checkout, its git remote is not this repo.
+        run: gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber "dist/$ASSET"
+
+      - name: Upload the encrypted build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}-${{ matrix.name }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+  # SHA256SUMS of every binary in the draft; published (public prerelease, never latest) once all seven are in.
+  publish:
+    needs: [plan, build]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          ID: ${{ needs.plan.outputs.id }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ALL=(modem-probe-windows-x64.exe modem-probe-windows-x86.exe modem-probe-windows-arm64.exe
+            modem-probe-macos-universal modem-probe-linux-x86_64 modem-probe-linux-aarch64 modem-probe-linux-armv7)
+          mkdir -p rel && cd rel
+          gh release download "$TAG" -R "$REPO" -p 'modem-probe-*'
+          shopt -s nullglob
+          files=(modem-probe-*)
+          [ "${#files[@]}" -gt 0 ] || { echo "::error::no modem-probe binary in $TAG"; exit 1; }
+          sha256sum "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" -R "$REPO" --clobber SHA256SUMS
+          missing=()
+          for f in "${ALL[@]}"; do [ -f "$f" ] || missing+=("$f"); done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::warning::$TAG stays a draft, missing: ${missing[*]} (rerun with -f targets=…)"
+            echo "\`$TAG\` stays a draft, missing: ${missing[*]}" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          URL="$(gh api -X PATCH "repos/$REPO/releases/$ID" -F draft=false -F prerelease=true -f make_latest=false --jq .html_url)"
+          echo "Published \`$TAG\` (public prerelease, never latest): $URL" >> "$GITHUB_STEP_SUMMARY"
