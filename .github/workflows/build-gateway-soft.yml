@@ -1,5 +1,9 @@
-# Manual only. Builds a Gateway Soft release of the private s00d/gateway-soft-rs here, in public, so Actions
-# minutes are free: the desktop app, the desktop UI for Android, Gateway Phone and Gateway Proxy in one run.
+# Manual only. Builds Gateway Soft (apps/gateway-soft of the private s00d/gateway-soft-rs) here, in public, so Actions
+# minutes are free: the desktop app and the desktop UI for Android, into its own release `gateway-soft-v<version>`
+# (ADR-0083 there: every app its own workflow and release; Gateway Phone and Gateway Proxy have theirs). Its updaters
+# find it by the tag prefix, never by `releases/latest`; publish it as the repo's latest
+# (`gh release edit gateway-soft-v<version> --draft=false --latest`): the README and the app's "releases" link open
+# `releases/latest`.
 # Nothing of the source may leak from this public repo:
 #  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
 #  - no Actions caches (turned off 2026-12-09: the storage quota);
@@ -10,13 +14,13 @@
 # One draft per version, made once by `plan` before any build: every build uploads into it by id, so parallel
 # builds can no longer each create their own draft. The builds do not write latest.json (they would race on
 # it); `updater` writes it once from the .sig files in the draft. Publishing the draft stays manual.
-name: Release
+name: Build Gateway Soft
 
 on:
   workflow_dispatch:
     inputs:
       targets:
-        description: "Comma-separated: macos, linux, linux-aarch64, linux-armv7, windows, windows-x86, windows-arm64, android, phone, proxy (empty = all); rebuild a part of the draft"
+        description: "Comma-separated: macos, linux, linux-aarch64, linux-armv7, windows, windows-x86, windows-arm64, android (empty = all); rebuild a part of the draft"
         required: false
         default: ""
       ref:
@@ -29,7 +33,7 @@ permissions:
 
 # Two runs of one version would race on the draft again.
 concurrency:
-  group: release
+  group: gateway-soft
   cancel-in-progress: false
 
 env:
@@ -44,7 +48,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       desktop: ${{ steps.plan.outputs.desktop }}
-      apk: ${{ steps.plan.outputs.apk }}
       android: ${{ steps.plan.outputs.android }}
       tag: ${{ steps.draft.outputs.tag }}
       release_id: ${{ steps.draft.outputs.release_id }}
@@ -55,7 +58,7 @@ jobs:
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
           persist-credentials: false
-          sparse-checkout: package.json
+          sparse-checkout: apps/gateway-soft/package.json
           sparse-checkout-cone-mode: false
 
       - id: plan
@@ -76,19 +79,13 @@ jobs:
               {"os": "windows-x86", "platform": "windows-latest", "args": "--target i686-pc-windows-msvc", "rust_targets": "i686-pc-windows-msvc"},
               {"os": "windows-arm64", "platform": "windows-latest", "args": "--target aarch64-pc-windows-msvc --bundles nsis", "rust_targets": "aarch64-pc-windows-msvc"},
           ]
-          apk = [
-              {"name": "phone", "app": "gateway-phone", "title": "Gateway Phone"},
-              {"name": "proxy", "app": "gateway-proxy", "title": "Gateway Proxy"},
-          ]
           wanted = {t.strip() for t in os.environ.get("TARGETS", "").split(",") if t.strip()}
-          known = {e["os"] for e in desktop} | {e["name"] for e in apk} | {"android"}
+          known = {e["os"] for e in desktop} | {"android"}
           if wanted - known:
               raise SystemExit(f"unknown targets: {sorted(wanted - known)}")
           pick = lambda key: not wanted or key in wanted
           d = [e for e in desktop if pick(e["os"])]
-          a = [e for e in apk if pick(e["name"])]
           print("desktop=" + (json.dumps({"include": d}) if d else ""))
-          print("apk=" + (json.dumps({"include": a}) if a else ""))
           print("android=" + ("true" if pick("android") else ""))
           PY
 
@@ -98,9 +95,10 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          TAG="v$(node -p "require('./package.json').version")"
+          VERSION="$(node -p "require('./apps/gateway-soft/package.json').version")"
+          TAG="gateway-soft-v$VERSION"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          found="$(gh api "repos/$REPO/releases?per_page=100" --jq "[.[] | select(.tag_name == \"$TAG\") | {id, draft}]")"
+          found="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | {id, draft}" | jq -s .)"
           count="$(jq length <<<"$found")"
           if [ "$count" -gt 1 ]; then
             echo "::error::$count releases have the tag $TAG: keep one"; exit 1
@@ -111,7 +109,7 @@ jobs:
             fi
             id="$(jq '.[0].id' <<<"$found")"
           else
-            id="$(gh api "repos/$REPO/releases" -f tag_name="$TAG" -f name="Gateway Soft $TAG" \
+            id="$(gh api "repos/$REPO/releases" -f tag_name="$TAG" -f name="Gateway Soft v$VERSION" \
               -f body="$RELEASE_BODY" -F draft=true -F prerelease=false --jq .id)"
           fi
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
@@ -411,129 +409,6 @@ jobs:
         if: always()
         run: rm -f apps/gateway-soft/src-tauri/gen/android/release.jks apps/gateway-soft/src-tauri/gen/android/keystore.properties
 
-  # Gateway Phone and Gateway Proxy APKs: the same build, each its own app.
-  apk:
-    needs: plan
-    if: needs.plan.outputs.apk != ''
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.apk) }}
-    name: ${{ matrix.title }} APK
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          repository: s00d/gateway-soft-rs
-          ref: ${{ inputs.ref }}
-          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
-          persist-credentials: false
-
-      - uses: actions/checkout@v4
-        with:
-          path: .ci
-          sparse-checkout: ci
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 9.15.9
-          run_install: false
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - uses: android-actions/setup-android@v3
-        with:
-          # The default also installs the legacy `tools` package, gone from cmdline-tools 16+.
-          packages: platform-tools
-
-      - name: Install the Android NDK
-        run: |
-          set -euo pipefail
-          sdkmanager --install "ndk;28.1.13356709"
-          NDK="$ANDROID_HOME/ndk/28.1.13356709"
-          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          {
-            echo "NDK_HOME=$NDK"
-            echo "ANDROID_NDK_HOME=$NDK"
-            # rustls/ring is the only C code (no OpenSSL): it needs the NDK clang per target.
-            echo "CC_aarch64_linux_android=$BIN/aarch64-linux-android26-clang"
-            echo "AR_aarch64_linux_android=$BIN/llvm-ar"
-            echo "RANLIB_aarch64_linux_android=$BIN/llvm-ranlib"
-            echo "CC_armv7_linux_androideabi=$BIN/armv7a-linux-androideabi26-clang"
-            echo "AR_armv7_linux_androideabi=$BIN/llvm-ar"
-            echo "RANLIB_armv7_linux_androideabi=$BIN/llvm-ranlib"
-          } >> "$GITHUB_ENV"
-
-      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
-        shell: bash
-        env:
-          TARGETS: aarch64-linux-android,armv7-linux-androideabi
-        run: |
-          set -euo pipefail
-          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
-
-      - name: Install frontend dependencies
-        run: pnpm install
-
-      # Gradle's rustBuild task calls the Tauri CLI shim committed in apps/<app>/src-tauri/tauri.
-
-      - name: Release signing
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        working-directory: apps/${{ matrix.app }}/src-tauri/gen/android
-        run: |
-          set -euo pipefail
-          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
-            echo "::warning::Signing secrets are not set: the APK will be UNSIGNED (Android refuses to install it)."
-            exit 0
-          fi
-          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > release.jks
-          {
-            echo "storeFile=release.jks"
-            echo "storePassword=${ANDROID_KEY_PASSWORD}"
-            echo "keyAlias=${ANDROID_KEY_ALIAS}"
-            echo "keyPassword=${ANDROID_KEY_PASSWORD}"
-          } > keystore.properties
-          echo "Release signing configured (alias ${ANDROID_KEY_ALIAS})."
-
-      - uses: tauri-apps/tauri-action@v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tauriScript: node ${{ github.workspace }}/.ci/ci/quiet.mjs pnpm tauri
-          projectPath: apps/${{ matrix.app }}
-          mobile: android
-          args: --apk --target aarch64 --target armv7
-          releaseId: ${{ needs.plan.outputs.release_id }}
-          tagName: ${{ needs.plan.outputs.tag }}
-          releaseDraft: true
-          uploadUpdaterJson: false
-          # APKs go to the release; workflow artifacts only duplicated them and ate the storage quota.
-          uploadWorkflowArtifacts: false
-
-      - name: Upload the encrypted build log
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-${{ github.job }}-${{ matrix.name }}
-          path: ${{ runner.temp }}/build-logs/
-          if-no-files-found: ignore
-          retention-days: 3
-
-      - name: Remove the keystore
-        if: always()
-        run: rm -f apps/${{ matrix.app }}/src-tauri/gen/android/release.jks apps/${{ matrix.app }}/src-tauri/gen/android/keystore.properties
-
   # latest.json for the desktop updater, written once after every desktop job from the .sig files in the
   # draft (a partial rebuild keeps the platforms already there). Asset API URLs, as tauri-action writes
   # them: stable when the draft is published.
@@ -591,7 +466,7 @@ jobs:
           if not platforms:
               raise SystemExit("no .sig in the draft: the desktop bundles were not signed")
           manifest = {
-              "version": os.environ["TAG"].removeprefix("v"),
+              "version": os.environ["TAG"].removeprefix("gateway-soft-v"),
               "notes": os.environ["RELEASE_BODY"],
               "pub_date": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
               "platforms": platforms,

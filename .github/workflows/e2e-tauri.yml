@@ -1,5 +1,5 @@
 # Manual only. Runs on the private s00d/gateway-soft-rs checked out here (public repo, free minutes).
-# Same rules as release.yml: read-only deploy key, no source-derived caches or artifacts, every
+# Same rules as build-gateway-soft.yml: read-only deploy key, no source-derived caches or artifacts, every
 # command that can print source (compilers, test failures with code frames) runs through
 # ci/quiet.mjs, which hides the output and encrypts it for the owner on failure.
 name: E2E Tauri

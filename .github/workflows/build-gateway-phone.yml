@@ -1,0 +1,194 @@
+# Manual only. Builds Gateway Phone (apps/gateway-phone of the private s00d/gateway-soft-rs) here, in public, so Actions minutes
+# are free: its APK (arm64 + armv7, the Android release key shared by every app of the repo) into its own release
+# `gateway-phone-v<version>` (ADR-0083 there: every app its own workflow and release). The app's self-update (gs-update) finds
+# it by that tag prefix, never by `releases/latest`: publish it WITHOUT making it latest
+# (`gh release edit gateway-phone-v<version> --draft=false --latest=false`), Gateway Soft's release stays the repo's latest.
+# Nothing of the source may leak from this public repo:
+#  - checkout with a read-only deploy key (SOURCE_DEPLOY_KEY), credentials not kept in .git;
+#  - no Actions caches;
+#  - build output goes through ci/quiet.mjs: hidden on success, encrypted for the owner on failure
+#    (compiler errors quote source lines); no workflow artifacts other than that encrypted log;
+#  - the release carries only the built APKs.
+# `plan` finds or makes the draft once; a rerun uploads into it, a published version is refused. Publishing is manual.
+name: Build Gateway Phone
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or full 40-char commit SHA to build (empty = the source's default branch)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+# Two runs of one version would race on the draft.
+concurrency:
+  group: gateway-phone
+  cancel-in-progress: false
+
+env:
+  LOG_PUBLIC_KEY: ${{ secrets.LOG_PUBLIC_KEY }}
+
+jobs:
+  # Reads the app's version and finds or makes the draft `gateway-phone-v<version>`.
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.draft.outputs.tag }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          sparse-checkout: apps/gateway-phone/package.json
+          sparse-checkout-cone-mode: false
+
+      - id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="$(node -p "require('./apps/gateway-phone/package.json').version")"
+          TAG="gateway-phone-v$VERSION"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          found="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$TAG\") | {id, draft}" | jq -s .)"
+          count="$(jq length <<<"$found")"
+          if [ "$count" -gt 1 ]; then
+            echo "::error::$count releases have the tag $TAG: keep one"; exit 1
+          fi
+          if [ "$count" -eq 1 ]; then
+            if [ "$(jq '.[0].draft' <<<"$found")" != "true" ]; then
+              echo "::error::$TAG is already published: bump the version first"; exit 1
+            fi
+            id="$(jq '.[0].id' <<<"$found")"
+          else
+            id="$(gh api "repos/$REPO/releases" -f tag_name="$TAG" -f name="Gateway Phone v$VERSION" \
+              -f body="Gateway Phone $VERSION. See the assets to download this version and install." \
+              -F draft=true -F prerelease=false -f make_latest=false --jq .id)"
+          fi
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+          echo "draft $TAG: $id"
+
+  apk:
+    needs: plan
+    name: Gateway Phone APK
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: s00d/gateway-soft-rs
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          path: .ci
+          sparse-checkout: ci
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        with:
+          # The default also installs the legacy `tools` package, gone from cmdline-tools 16+.
+          packages: platform-tools
+
+      - name: Install the Android NDK
+        run: |
+          set -euo pipefail
+          sdkmanager --install "ndk;28.1.13356709"
+          NDK="$ANDROID_HOME/ndk/28.1.13356709"
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            echo "NDK_HOME=$NDK"
+            echo "ANDROID_NDK_HOME=$NDK"
+            # rustls/ring is the only C code (no OpenSSL): it needs the NDK clang per target.
+            echo "CC_aarch64_linux_android=$BIN/aarch64-linux-android26-clang"
+            echo "AR_aarch64_linux_android=$BIN/llvm-ar"
+            echo "RANLIB_aarch64_linux_android=$BIN/llvm-ranlib"
+            echo "CC_armv7_linux_androideabi=$BIN/armv7a-linux-androideabi26-clang"
+            echo "AR_armv7_linux_androideabi=$BIN/llvm-ar"
+            echo "RANLIB_armv7_linux_androideabi=$BIN/llvm-ranlib"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Rust (the toolchain the source pins in rust-toolchain.toml)
+        shell: bash
+        env:
+          TARGETS: aarch64-linux-android,armv7-linux-androideabi
+        run: |
+          set -euo pipefail
+          ch=$(sed -n 's/^channel *= *"\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$ch" --profile minimal ${TARGETS:+--target "$TARGETS"}
+
+      - name: Install frontend dependencies
+        run: pnpm install
+
+      # Gradle's rustBuild task calls the Tauri CLI shim committed in apps/<app>/src-tauri/tauri.
+
+      - name: Release signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        working-directory: apps/gateway-phone/src-tauri/gen/android
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64}" ] || [ -z "${ANDROID_KEY_ALIAS}" ] || [ -z "${ANDROID_KEY_PASSWORD}" ]; then
+            echo "::warning::Signing secrets are not set: the APK will be UNSIGNED (Android refuses to install it)."
+            exit 0
+          fi
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > release.jks
+          {
+            echo "storeFile=release.jks"
+            echo "storePassword=${ANDROID_KEY_PASSWORD}"
+            echo "keyAlias=${ANDROID_KEY_ALIAS}"
+            echo "keyPassword=${ANDROID_KEY_PASSWORD}"
+          } > keystore.properties
+          echo "Release signing configured (alias ${ANDROID_KEY_ALIAS})."
+
+      - uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tauriScript: node ${{ github.workspace }}/.ci/ci/quiet.mjs pnpm tauri
+          projectPath: apps/gateway-phone
+          mobile: android
+          args: --apk --target aarch64 --target armv7
+          releaseId: ${{ needs.plan.outputs.release_id }}
+          tagName: ${{ needs.plan.outputs.tag }}
+          releaseDraft: true
+          uploadUpdaterJson: false
+          # APKs go to the release; workflow artifacts only duplicated them and ate the storage quota.
+          uploadWorkflowArtifacts: false
+
+      - name: Upload the encrypted build log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.job }}
+          path: ${{ runner.temp }}/build-logs/
+          if-no-files-found: ignore
+          retention-days: 3
+
+      - name: Remove the keystore
+        if: always()
+        run: rm -f apps/gateway-phone/src-tauri/gen/android/release.jks apps/gateway-phone/src-tauri/gen/android/keystore.properties

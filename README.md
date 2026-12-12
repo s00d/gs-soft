@@ -11,19 +11,19 @@ Gateway Soft is a production modem gateway for SMS, voice, and multi-port orches
 | **Product site** | [s00d.github.io/gs-soft](https://s00d.github.io/gs-soft/) |
 | **Screen-by-screen help** | [s00d.github.io/gs-soft/help](https://s00d.github.io/gs-soft/help) |
 
-## Builds in each release
+## Releases
 
-Every `v*` tag ships artifacts for the channels you need:
+Every app has its own releases, tagged `<app>-v<version>`:
 
-- **Headless gateway** — server installers and portable bundles (Linux, macOS, Windows).
-- **Desktop app** — native shell with tray and auto-updates.
-- **Android APK** — mobile ops build.
+- **`gateway-soft-v*`** (the latest release) — the desktop app and headless gateway (Linux, macOS, Windows) and its Android build.
+- **`gateway-phone-v*`**, **`gateway-proxy-v*`** — the Gateway Phone and Gateway Proxy APKs.
+- **`gateway-vpn-server-v*`**, **`modem-probe-v*`** — prereleases of the Gateway VPN server and the modem probe tool.
 
-Open the latest release, download the file for your OS and architecture, and follow the short guide on the [landing downloads section](https://s00d.github.io/gs-soft/#downloads).
+Download the file for your OS and architecture and follow the short guide on the [downloads page](https://s00d.github.io/gs-soft/downloads).
 
 ## Updates
 
-Headless and desktop builds check this repository for newer `v*` releases and update automatically when configured. See release notes on each tag for changes.
+Each app checks this repository for the newest release of its own tag prefix and updates automatically when configured. See release notes on each tag for changes.
 
 ## Support
 
