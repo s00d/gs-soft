@@ -8,11 +8,15 @@ import { setTimeout as delay } from "node:timers/promises";
 
 const PORT = 9333;
 const STEP_MS = 20_000;
+// The app passes its own browser arguments, so the environment variable does not count; the policy does.
+execFileSync("reg", [
+  "add", "HKLM\\Software\\Policies\\Microsoft\\Edge\\WebView2\\AdditionalBrowserArguments",
+  "/v", "gateway-soft-rs.exe", "/t", "REG_SZ", "/d", `--remote-debugging-port=${PORT} --remote-allow-origins=*`, "/f",
+]);
 const app = spawn(process.argv[2], [], {
   env: {
     ...process.env,
     GS_DATA_DIR: mkdtempSync(join(tmpdir(), "gs-window-")),
-    WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${PORT} --remote-allow-origins=*`,
   },
   stdio: "inherit",
 });
