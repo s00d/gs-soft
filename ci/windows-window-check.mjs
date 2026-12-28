@@ -48,17 +48,22 @@ async function connect(target) {
 
 /** The page of the main window (the splash screen is another one). */
 async function mainPage() {
-  for (let i = 0; i < 90; i++) {
-    const targets = await fetch(`http://127.0.0.1:${PORT}/json`).then((r) => r.json(), () => []);
+  let seen = "nothing";
+  for (let i = 0; i < 40; i++) {
+    const targets = await fetch(`http://127.0.0.1:${PORT}/json`).then(
+      (r) => r.json(),
+      (e) => ((seen = `${e.message} ${e.cause?.code}`), []),
+    );
     for (const target of targets.filter((t) => t.type === "page")) {
       const page = await connect(target);
       const label = await page.evaluate("window.__TAURI_INTERNALS__?.metadata?.currentWebview?.label");
+      seen = `${target.url} label=${label}`;
       if (label === "main") return page;
       page.ws.close();
     }
     await delay(1000);
   }
-  throw new Error("the main window did not come up");
+  throw new Error(`the main window did not come up, last seen: ${seen}`);
 }
 
 /** Windows' own view: does the window answer messages (what "not responding" is based on), and its size. */
@@ -91,7 +96,11 @@ async function clickFullscreen(page) {
 
 let failed = false;
 try {
-  const page = await mainPage();
+  const page = await mainPage().catch((error) => {
+    const ps = `Get-CimInstance Win32_Process -Filter "name='msedgewebview2.exe'" | Select -First 3 -Expand CommandLine`;
+    console.log(execFileSync("pwsh", ["-NoProfile", "-Command", ps], { encoding: "utf8" }));
+    throw error;
+  });
   await delay(8000);
   console.log(`start: responding=${windowState()}`);
   const steps = [
