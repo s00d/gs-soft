@@ -1,0 +1,38 @@
+# Manual only. Presses the window buttons (fullscreen, maximize, minimize) of an already built Gateway Soft on
+# Windows and fails if the app stops answering. Uses the release's setup file, no sources.
+name: Check Windows window
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release of Gateway Soft (a draft too), e.g. gateway-soft-v0.11.11"
+        required: true
+
+permissions:
+  contents: write # drafts are visible only with write access
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: ci
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Unpack the setup file
+        shell: bash
+        run: |
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p '*_x64-setup.exe' -D dl
+          7z x -y -oapp dl/*_x64-setup.exe > /dev/null
+          ls -l app
+      - name: Press the window buttons
+        shell: bash
+        run: node ci/windows-window-check.mjs "$(cygpath -w "$PWD/app/gateway-soft-rs.exe")"
